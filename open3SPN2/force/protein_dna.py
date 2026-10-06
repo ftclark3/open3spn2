@@ -10,17 +10,21 @@ _proteinResidues = ['IPR', 'IGL', 'NGP']
 
 class ExclusionProteinDNA(ProteinDNAForce):
     """ Protein-DNA exclusion potential"""
-    def __init__(self, dna, protein, k=1, radius_override = None, cutoff = 1.55, force_group=14):
+    def __init__(self, dna, protein, k=1, radius_override = None, cutoff = 1.55, force_group=14,
+                       remove_r6=0.0 # default to not removing the r^6 part;
+                                     # set to 1.0 to completely remove it
+                       ):
         self.k = k
         self.force_group = force_group
         self.radius_override = radius_override
         self.cutoff = cutoff    #cutoff is in nm
+        self.remove_r6 = remove_r6
         super().__init__(dna, protein)
 
     def reset(self):
         exclusionForce = openmm.CustomNonbondedForce(f"""k_exclusion_protein_DNA*energy;
-                         energy=(4*epsilon*((sigma/r)^12-(sigma/r)^6)-offset)*step(cutoff-r);
-                         offset=4*epsilon*((sigma/cutoff)^12-(sigma/cutoff)^6);
+                         energy=(4*epsilon*((sigma/r)^12-{1-self.remove_r6}*(sigma/r)^6)-offset)*step(cutoff-r);
+                         offset=4*epsilon*((sigma/cutoff)^12-{1-self.remove_r6}*(sigma/cutoff)^6);
                          sigma=0.5*(sigma1+sigma2);
                          epsilon=sqrt(epsilon1*epsilon2);
                          cutoff=sqrt(cutoff1*cutoff2)""")

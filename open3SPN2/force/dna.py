@@ -94,15 +94,19 @@ class Angle(DNAForce, openmm.CustomAngleForce):
 
 
 class Stacking(DNAForce, openmm.CustomCompoundBondForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=8):
+    def __init__(self, dna, k=1, k_name=None, force_group=8, cap=None):
         self.k = k
         self.k_name = k_name or 'k_stacking'
         self.force_group = force_group
+        self.cap = cap # None or a float/int (kJ/mol)
         super().__init__(dna)
 
     def reset(self):
-        stackingForce = openmm.CustomCompoundBondForce(3, f"""{self.k_name}*energy;
-                        energy=rep+f2*attr;
+        if self.cap is None: 
+            main_energy_string = f'{self.k_name}*(rep+f2*attr)'
+        else:
+            main_energy_string = f'{self.k_name}*min(rep+f2*attr,{self.cap})'
+        stackingForce = openmm.CustomCompoundBondForce(3, f"""{main_energy_string};
                         rep=epsilon*(1-exp(-alpha*(dr)))^2*step(-dr);
                         attr=epsilon*(1-exp(-alpha*(dr)))^2*step(dr)-epsilon;
                         dr=distance(p2,p3)-sigma;
@@ -168,16 +172,21 @@ class Dihedral(DNAForce, openmm.CustomTorsionForce):
 
 
 class BasePair(DNAForce, openmm.CustomHbondForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=10):
+    def __init__(self, dna, k=1, k_name=None, force_group=10, cap=None):
         self.k = k
         self.k_name = k_name or 'k_basepair'
         self.force_group = force_group
         self.min_seq_sep = 3
+        self.cap = cap # None or float/int (kJ/mol)
         super().__init__(dna)
 
     def reset(self):
         def basePairForce():
-            pairForce = openmm.CustomHbondForce(f'''{self.k_name}*seqsep*energy;
+            if self.cap is None:
+                main_energy_string = f'{self.k_name}*seqsep*energy'
+            else:
+                main_energy_string = f'min({self.k_name}*seqsep*energy,{self.cap})'
+            pairForce = openmm.CustomHbondForce(f'''{main_energy_string};
                         seqsep=step(abs(seqid_a-seqid_d)-{self.min_seq_sep});
                         energy=rep+1/2*(1+cos(dphi))*fdt1*fdt2*attr;
                         rep  = epsilon*(1-exp(-alpha*dr))^2*(1-step(dr));
@@ -453,7 +462,7 @@ class CrossStacking(DNAForce):
 
 
 class Exclusion(DNAForce, openmm.CustomNonbondedForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=12):
+    def __init__(self, dna, k=1, k_name=None, force_group=12, cap=None):
         self.k = k
         self.k_name = k_name or 'k_exclusion'
         self.force_group = force_group
@@ -461,12 +470,17 @@ class Exclusion(DNAForce, openmm.CustomNonbondedForce):
         # masking one residue (min_seq_sep=2) reproduces the intra-residue and neighboring-residue
         # exclusions of 3SPN2.
         self.min_seq_sep = 2
+        self.cap = cap
         super().__init__(dna)
 
     def reset(self):
+        if self.cap is None:
+            main_energy_string = f'{self.k_name}*mask*seqsep*core'
+        else:
+            main_energy_string = f'min({self.k_name}*mask*seqsep*core,{self.cap})'
         # `mask` is 0 for complementary base pairs (bt1+bt2 == 5) and `seqsep` is 0 for pairs close
         # in sequence, so those pairs contribute no energy and no force.
-        exclusionForce = openmm.CustomNonbondedForce(f"""{self.k_name}*mask*seqsep*core;
+        exclusionForce = openmm.CustomNonbondedForce(f"""{main_energy_string};
                          core=(epsilon*((sigma/r)^12-2*(sigma/r)^6)+epsilon)*step(sigma-r);
                          seqsep=step(abs(seqid2-seqid1)-{self.min_seq_sep});
                          mask=1-step(bt1+bt2-4.5)*step(5.5-bt1-bt2);

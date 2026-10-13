@@ -94,18 +94,19 @@ class Angle(DNAForce, openmm.CustomAngleForce):
 
 
 class Stacking(DNAForce, openmm.CustomCompoundBondForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=8, cap=None):
+    def __init__(self, dna, k=1, k_name=None, force_group=8, cap=None, attr_ko=None):
         self.k = k
         self.k_name = k_name or 'k_stacking'
         self.force_group = force_group
         self.cap = cap # None or a float/int (kJ/mol)
+        self.attr_ko = attr_ko
         super().__init__(dna)
 
     def reset(self):
         if self.cap is None: 
-            main_energy_string = f'{self.k_name}*(rep+f2*attr)'
+            main_energy_string = f'{self.k_name}*(rep+f2*attr*(1-{float(self.attr_ko)}))'
         else:
-            main_energy_string = f'{self.k_name}*min(rep+f2*attr,{self.cap})'
+            main_energy_string = f'{self.k_name}*min(rep+f2*attr*(1-{float(self.attr_ko)}),{self.cap})'
         stackingForce = openmm.CustomCompoundBondForce(3, f"""{main_energy_string};
                         rep=epsilon*(1-exp(-alpha*(dr)))^2*step(-dr);
                         attr=epsilon*(1-exp(-alpha*(dr)))^2*step(dr)-epsilon;
@@ -172,12 +173,13 @@ class Dihedral(DNAForce, openmm.CustomTorsionForce):
 
 
 class BasePair(DNAForce, openmm.CustomHbondForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=10, cap=None):
+    def __init__(self, dna, k=1, k_name=None, force_group=10, cap=None, attr_ko=None):
         self.k = k
         self.k_name = k_name or 'k_basepair'
         self.force_group = force_group
         self.min_seq_sep = 3
         self.cap = cap # None or float/int (kJ/mol)
+        self.attr_ko = attr_ko
         super().__init__(dna)
 
     def reset(self):
@@ -188,7 +190,7 @@ class BasePair(DNAForce, openmm.CustomHbondForce):
                 main_energy_string = f'min({self.k_name}*seqsep*energy,{self.cap})'
             pairForce = openmm.CustomHbondForce(f'''{main_energy_string};
                         seqsep=step(abs(seqid_a-seqid_d)-{self.min_seq_sep});
-                        energy=rep+1/2*(1+cos(dphi))*fdt1*fdt2*attr;
+                        energy=rep+1/2*(1+cos(dphi))*fdt1*fdt2*attr*(1-{float(self.attr_ko)});
                         rep  = epsilon*(1-exp(-alpha*dr))^2*(1-step(dr));
                         attr = epsilon*(1-exp(-alpha*dr))^2*step(dr)-epsilon;
                         fdt1 = max(f1*pair0t1,pair1t1);
@@ -271,6 +273,13 @@ class BasePair(DNAForce, openmm.CustomHbondForce):
                           pair.rang,
                           pair.epsilon,
                           pair.alpha]
+
+            print(f'pair_definition index {i}:')
+            print(f'    D1_list: {D1_list}')
+            print(f'    A1_list: {A1_list}')
+            print(f'    D2_list: {D2_list}')
+            print(f'    A2_list: {A2_list}')
+            print(f'    parameters: {parameters}')
 
             # Add donors and acceptors
             # Here I am including the same atom twice,

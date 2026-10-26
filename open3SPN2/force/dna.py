@@ -87,6 +87,7 @@ class Angle(DNAForce, openmm.CustomAngleForce):
         self.force = angleForce
 
     def defineInteraction(self):
+        #breakpoint()
         for i, a in self.dna.angles.iterrows():
             parameters = [a['t0'] * _af,
                           a['epsilon'] * 2]
@@ -94,12 +95,13 @@ class Angle(DNAForce, openmm.CustomAngleForce):
 
 
 class Stacking(DNAForce, openmm.CustomCompoundBondForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=8, cap=None, attr_ko=None):
+    def __init__(self, dna, k=1, k_name=None, force_group=8, cap=None, attr_ko=0, paircap=None):
         self.k = k
         self.k_name = k_name or 'k_stacking'
         self.force_group = force_group
         self.cap = cap # None or a float/int (kJ/mol)
         self.attr_ko = attr_ko
+        self.paircap = paircap
         super().__init__(dna)
 
     def reset(self):
@@ -107,8 +109,12 @@ class Stacking(DNAForce, openmm.CustomCompoundBondForce):
             main_energy_string = f'{self.k_name}*(rep+f2*attr*(1-{float(self.attr_ko)}))'
         else:
             main_energy_string = f'{self.k_name}*min(rep+f2*attr*(1-{float(self.attr_ko)}),{self.cap})'
+        if self.paircap is None:
+            rep_energy_string = 'epsilon*(1-exp(-alpha*(dr)))^2*step(-dr)'
+        else:
+            rep_energy_string = f'min(epsilon*(1-exp(-alpha*(dr)))^2*step(-dr),{self.paircap})'
         stackingForce = openmm.CustomCompoundBondForce(3, f"""{main_energy_string};
-                        rep=epsilon*(1-exp(-alpha*(dr)))^2*step(-dr);
+                        rep={rep_energy_string};
                         attr=epsilon*(1-exp(-alpha*(dr)))^2*step(dr)-epsilon;
                         dr=distance(p2,p3)-sigma;
                         f2=max(f*pair2,pair1);
@@ -173,13 +179,14 @@ class Dihedral(DNAForce, openmm.CustomTorsionForce):
 
 
 class BasePair(DNAForce, openmm.CustomHbondForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=10, cap=None, attr_ko=None):
+    def __init__(self, dna, k=1, k_name=None, force_group=10, cap=None, attr_ko=0, paircap=None):
         self.k = k
         self.k_name = k_name or 'k_basepair'
         self.force_group = force_group
         self.min_seq_sep = 3
         self.cap = cap # None or float/int (kJ/mol)
         self.attr_ko = attr_ko
+        self.paircap = paircap
         super().__init__(dna)
 
     def reset(self):
@@ -188,10 +195,14 @@ class BasePair(DNAForce, openmm.CustomHbondForce):
                 main_energy_string = f'{self.k_name}*seqsep*energy'
             else:
                 main_energy_string = f'min({self.k_name}*seqsep*energy,{self.cap})'
+            if self.paircap is None:
+                rep_energy_string = 'epsilon*(1-exp(-alpha*dr))^2*(1-step(dr))'
+            else:
+                rep_energy_string = f'min(epsilon*(1-exp(-alpha*dr))^2*(1-step(dr)),{self.paircap})'
             pairForce = openmm.CustomHbondForce(f'''{main_energy_string};
                         seqsep=step(abs(seqid_a-seqid_d)-{self.min_seq_sep});
                         energy=rep+1/2*(1+cos(dphi))*fdt1*fdt2*attr*(1-{float(self.attr_ko)});
-                        rep  = epsilon*(1-exp(-alpha*dr))^2*(1-step(dr));
+                        rep  = {rep_energy_string};
                         attr = epsilon*(1-exp(-alpha*dr))^2*step(dr)-epsilon;
                         fdt1 = max(f1*pair0t1,pair1t1);
                         fdt2 = max(f2*pair0t2,pair1t2);
@@ -274,12 +285,12 @@ class BasePair(DNAForce, openmm.CustomHbondForce):
                           pair.epsilon,
                           pair.alpha]
 
-            print(f'pair_definition index {i}:')
-            print(f'    D1_list: {D1_list}')
-            print(f'    A1_list: {A1_list}')
-            print(f'    D2_list: {D2_list}')
-            print(f'    A2_list: {A2_list}')
-            print(f'    parameters: {parameters}')
+            #print(f'pair_definition index {i}:')
+            #print(f'    D1_list: {D1_list}')
+            #print(f'    A1_list: {A1_list}')
+            #print(f'    D2_list: {D2_list}')
+            #print(f'    A2_list: {A2_list}')
+            #print(f'    parameters: {parameters}')
 
             # Add donors and acceptors
             # Here I am including the same atom twice,
@@ -306,7 +317,7 @@ class CrossStacking(DNAForce):
         super().__init__(dna)
 
     def reset(self):
-        def crossStackingForce(parametersOnDonor=False):
+        def crossStackingForce(parametersOnDonor=False):#*delta(dres+ares-21)
             crossForce = openmm.CustomHbondForce(f'''{self.k_name}*seqsep*energy;
                          seqsep   = step(abs(seqid_a-seqid_d)-{self.min_seq_sep});
                          energy   = fdt3*fdtCS*attr/2;
@@ -342,6 +353,8 @@ class CrossStacking(DNAForce):
                     crossForce.addPerAcceptorParameter(p)
             crossForce.addPerDonorParameter('seqid_d')
             crossForce.addPerAcceptorParameter('seqid_a')
+            crossForce.addPerDonorParameter('dres')
+            crossForce.addPerAcceptorParameter('ares')
             crossForce.addGlobalParameter('pi', np.pi)
             crossForce.addGlobalParameter(self.k_name, self.k)
             #crossForce.addEnergyParameterDerivative(self.k_name)
@@ -400,13 +413,20 @@ class CrossStacking(DNAForce):
                   for base, forces in self.crossStackingForces.items()}
 
         donors = {i: [] for i in ['A', 'T', 'G', 'C']}
+        counter = 0
         for donator, donator2, d1, d2, d3 in zip(D1.itertuples(), D3.itertuples(), D1['index'], D2['index'],
                                                  D3['index']):
+            #break
             d1t = donator.name
             d3t = donator2.name
             c1, c2 = self.crossStackingForces[d1t]
             a1t = _complement[d1t]
             param = cross_definition.loc[[(a1t, d1t, d3t)]].squeeze()
+            #breakpoint()
+            #if param['eps_cs2'] in [2.439109, 2.565637, 3.249181]:
+            #    param['eps_cs2'] = 0
+            #param['eps_cs2'] = 2.439109 #param.loc[param['eps_cs2']==2.439109, 'eps_cs2'] = 0
+            #para#param.loc[param['eps_cs2']==2.565637, 'eps_cs2'] = 0
             parameters = [param['t03'] * _af,
                           param['T0CS_2'] * _af,
                           param['rng_cs2'],
@@ -415,18 +435,32 @@ class CrossStacking(DNAForce):
                           param['alpha_cs2'],
                           param['Sigma_2']]
             seqid = [int(donator.seqid)]
-            groups[d1t][0]['donors'][(d1, d2, d3)] = c1.addDonor(d1, d2, d3, seqid)
-            groups[d1t][1]['acceptors'][(d1, d2, d3)] = c2.addAcceptor(d1, d2, d3, parameters + seqid)
+            #if counter == 1:
+            #breakpoint()
+            try:
+                groups[d1t][0]['donors'][(d1, d2, d3)] = c1.addDonor(d1, d2, d3, seqid + [donator.resSeq])
+            except:
+                raise
+                breakpoint()
+            groups[d1t][1]['acceptors'][(d1, d2, d3)] = c2.addAcceptor(d1, d2, d3, parameters + seqid + [donator.resSeq])
             donors[d1t] += [d1]
+            counter += 1
+            
 
         aceptors = {i: [] for i in ['A', 'T', 'G', 'C']}
+        counter = 0
         for aceptor, aceptor2, a1, a2, a3 in zip(A1.itertuples(), A3.itertuples(), A1['index'], A2['index'],
                                                  A3['index']):
+            #break
             a1t = aceptor.name
             a3t = aceptor2.name
             c1, c2 = self.crossStackingForces[_complement[a1t]]
             d1t = _complement[a1t]
             param = cross_definition.loc[[(d1t, a1t, a3t)]].squeeze()
+            #if param['eps_cs1'] in [2.439109, 2.565637, 3.249181]:
+            #    param['eps_cs1'] = 0
+            #param.loc[param['eps_cs1']==2.439109, 'eps_cs1'] = 0
+            #param.loc[param['eps_cs1']==2.565637, 'eps_cs1'] = 0
             parameters = [param['t03'] * _af,
                           param['T0CS_1'] * _af,
                           param['rng_cs1'],
@@ -435,10 +469,14 @@ class CrossStacking(DNAForce):
                           param['alpha_cs1'],
                           param['Sigma_1']]
             seqid = [int(aceptor.seqid)]
-            groups[d1t][0]['acceptors'][(a1, a2, a3)] = c1.addAcceptor(a1, a2, a3, parameters + seqid)
-            groups[d1t][1]['donors'][(a1, a2, a3)] = c2.addDonor(a1, a2, a3, seqid)
+            #if counter in [0,37]: # first or last; gives energy of 0
+            #if counter in [0,36]: # first or second to last; base pairs aligned, opposite particle 3 orientations
+            groups[d1t][0]['acceptors'][(a1, a2, a3)] = c1.addAcceptor(a1, a2, a3, parameters + seqid + [aceptor.resSeq])
+            groups[d1t][1]['donors'][(a1, a2, a3)] = c2.addDonor(a1, a2, a3, seqid + [aceptor.resSeq])
             aceptors[d1t] += [a1]
-
+            counter += 1
+            #break
+        
         # The sequence separation mask already sets the energy of close-in-sequence pairs to zero,
         # but a donor and an acceptor that share a particle define a degenerate geometry whose
         # angles and derivatives are undefined (https://github.com/cabb99/openawsem/issues/94), so
@@ -453,6 +491,7 @@ class CrossStacking(DNAForce):
                     shared = set().union(*[acceptors_by_particle.get(p, set()) for p in particles])
                     for acceptor_index in sorted(shared):
                         force.addExclusion(donor_index, acceptor_index)
+        #breakpoint()
 
     def addForce(self, system):
         for c1, c2 in self.crossStackingForces.values():

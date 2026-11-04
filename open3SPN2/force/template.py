@@ -1,4 +1,3 @@
-from ..parser.xyz import parse_xyz
 class DNAForce(object):
     """ Wrapper for the openMM force. """
 
@@ -26,37 +25,20 @@ class DNAForce(object):
 
     def addForce(self, system):
         """Add this force's OpenMM force to `system`. Forces that manage several OpenMM forces
-        (e.g. BasePair, CrossStacking) override this to add all of them."""
+        (e.g. BasePair, CrossStacking) override this to add all of them.
+
+        The system takes ownership of the OpenMM force, so the interaction table is read before it is added."""
+        if hasattr(type(self), 'parameter_table'):
+            self.parameter_table
         system.addForce(self.force)
 
-    def computeEnergy(self, system, trajectory):
-        # Parse trajectory
-        traj = parse_xyz('Tests/adna/traj.xyz')
+    def _checked_box(self, box):
+        if self.periodic and box is None:
+            raise ValueError(f'{type(self).__name__} uses periodic boundary conditions: a box is required')
+        if not self.periodic and box is not None:
+            raise ValueError(f'{type(self).__name__} does not use periodic boundary conditions: no box expected')
+        return box
 
-        # clear all forces on the system
-        system.clearForces()
-        # setup the force
-        self.setUpInteraction()
-        # for each item of the table:
-        # add the force item
-
-        # compute the energy for every frame
-
-        # return a Table with the energy
-
-    def computeSingleEnergy(self, system, trajectory):
-        # Parse trajectory
-        traj = parse_xyz('Tests/adna/traj.xyz')
-        # for each item of the table:
-        # clear all forces on the system
-        # system.clearForces()
-        # setup the force
-        # self.setUpInteraction()
-        # add the force item
-
-        # compute the energy for every frame
-
-        # return a table with the energy
 
 class ProteinDNAForce(DNAForce):
     def __init__(self, dna, protein):

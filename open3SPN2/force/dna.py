@@ -1,3 +1,4 @@
+import functools
 import numpy as np
 import pandas
 import itertools
@@ -6,6 +7,7 @@ import itertools
 import openmm
 import openmm.unit as unit
 from .template import DNAForce
+from . import backend
 _af = 1 * unit.degree / unit.radian  # angle scaling factor
 _dnaResidues = ['DA', 'DC', 'DT', 'DG']
 _complement = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G'}
@@ -28,6 +30,44 @@ def chained_sequence_index(atoms, chain_gap=100):
     chain_start = chains.min()
     chain_offset = (chains.max() - chain_start + chain_gap).cumsum().shift(fill_value=0)
     return resSeq - atoms['chainID'].map(chain_start) + atoms['chainID'].map(chain_offset)
+
+
+def hbond_pairs(force):
+    """Every donor-acceptor pair of a CustomHbondForce that is not excluded: particles d1, d2, d3, a1, a2, a3, the
+    per-donor and per-acceptor parameters and the cutoff, one row per pair."""
+    donor_names = [force.getPerDonorParameterName(i) for i in range(force.getNumPerDonorParameters())]
+    acceptor_names = [force.getPerAcceptorParameterName(i) for i in range(force.getNumPerAcceptorParameters())]
+    donors = pandas.DataFrame([[*particles, *parameters] for *particles, parameters in
+                               (force.getDonorParameters(i) for i in range(force.getNumDonors()))],
+                              columns=['d1', 'd2', 'd3'] + donor_names)
+    acceptors = pandas.DataFrame([[*particles, *parameters] for *particles, parameters in
+                                  (force.getAcceptorParameters(i) for i in range(force.getNumAcceptors()))],
+                                 columns=['a1', 'a2', 'a3'] + acceptor_names)
+    donors['donor'] = donors.index
+    acceptors['acceptor'] = acceptors.index
+    pairs = donors.merge(acceptors, how='cross')
+    excluded = pandas.DataFrame([force.getExclusionParticles(i) for i in range(force.getNumExclusions())],
+                                columns=['donor', 'acceptor'], dtype=int)
+    pairs = pairs.merge(excluded, how='left', indicator=True)
+    pairs = pairs[pairs['_merge'] == 'left_only'].drop(columns=['donor', 'acceptor', '_merge'])
+    pairs['cutoff'] = force.getCutoffDistance().value_in_unit(unit.nanometer)
+    return pairs.reset_index(drop=True)
+
+
+def nonbonded_pairs(force):
+    """Every pair i < j of particles of a CustomNonbondedForce that is not excluded: particles aai, aaj and the
+    per-particle parameters of each, suffixed 1 and 2 as in the energy expression, one row per pair."""
+    names = [force.getPerParticleParameterName(i) for i in range(force.getNumPerParticleParameters())]
+    particles = pandas.DataFrame([force.getParticleParameters(i) for i in range(force.getNumParticles())],
+                                 columns=names)
+    aai, aaj = np.triu_indices(len(particles), 1)
+    pairs = pandas.concat([pandas.DataFrame({'aai': aai, 'aaj': aaj}),
+                           particles.iloc[aai].add_suffix('1').reset_index(drop=True),
+                           particles.iloc[aaj].add_suffix('2').reset_index(drop=True)], axis=1)
+    excluded = pandas.DataFrame([sorted(force.getExclusionParticles(i)) for i in range(force.getNumExclusions())],
+                                columns=['aai', 'aaj'], dtype=int)
+    pairs = pairs.merge(excluded, how='left', indicator=True)
+    return pairs[pairs['_merge'] == 'left_only'].drop(columns='_merge').reset_index(drop=True)
 
 
 class Bond(DNAForce, openmm.CustomBondForce):
@@ -66,6 +106,20 @@ class Bond(DNAForce, openmm.CustomBondForce):
                           b['Kb4']]
             self.force.addBond(int(b['aai']), int(b['aaj']), parameters)
 
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per bond of the OpenMM force: particles aai, aaj and the per-bond parameters."""
+        names = [self.force.getPerBondParameterName(i) for i in range(self.force.getNumPerBondParameters())]
+        rows = []
+        for i in range(self.force.getNumBonds()):
+            aai, aaj, parameters = self.force.getBondParameters(i)
+            rows.append([aai, aaj, *parameters])
+        return pandas.DataFrame(rows, columns=['aai', 'aaj'] + names)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each bond of the parameter table at `coordinates` (nm), shape (..., bonds)."""
+        return self.k * backend.bond_energy(self.parameter_table, coordinates, self._checked_box(box))
+
 
 class Angle(DNAForce, openmm.CustomAngleForce):
     def __init__(self, dna, k=1, k_name=None, force_group=7):
@@ -92,6 +146,20 @@ class Angle(DNAForce, openmm.CustomAngleForce):
             parameters = [a['t0'] * _af,
                           a['epsilon'] * 2]
             self.force.addAngle(int(a['aai']), int(a['aaj']), int(a['aak']), parameters)
+
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per angle of the OpenMM force: particles aai, aaj, aak and the per-angle parameters."""
+        names = [self.force.getPerAngleParameterName(i) for i in range(self.force.getNumPerAngleParameters())]
+        rows = []
+        for i in range(self.force.getNumAngles()):
+            aai, aaj, aak, parameters = self.force.getAngleParameters(i)
+            rows.append([aai, aaj, aak, *parameters])
+        return pandas.DataFrame(rows, columns=['aai', 'aaj', 'aak'] + names)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each angle of the parameter table at `coordinates` (nm), shape (..., angles)."""
+        return self.k * backend.angle_energy(self.parameter_table, coordinates, self._checked_box(box))
 
 
 class Stacking(DNAForce, openmm.CustomCompoundBondForce):
@@ -143,6 +211,21 @@ class Stacking(DNAForce, openmm.CustomCompoundBondForce):
                           a['rng']]
             self.force.addBond([a['aai'], a['aaj'], a['aak']], parameters)
 
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per stacking of the OpenMM force: particles aai (sugar), aaj (base), aak (stacked base) and the
+        per-bond parameters."""
+        names = [self.force.getPerBondParameterName(i) for i in range(self.force.getNumPerBondParameters())]
+        rows = []
+        for i in range(self.force.getNumBonds()):
+            particles, parameters = self.force.getBondParameters(i)
+            rows.append([*particles, *parameters])
+        return pandas.DataFrame(rows, columns=['aai', 'aaj', 'aak'] + names)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each stacking of the parameter table at `coordinates` (nm), shape (..., stackings)."""
+        return self.k * backend.stacking_energy(self.parameter_table, coordinates, self._checked_box(box))
+
 
 class Dihedral(DNAForce, openmm.CustomTorsionForce):
     def __init__(self, dna, k=1, k_name=None, force_group=9):
@@ -177,9 +260,24 @@ class Dihedral(DNAForce, openmm.CustomTorsionForce):
             particles = [a['aai'], a['aaj'], a['aak'], a['aal']]
             self.force.addTorsion(*particles, parameters)
 
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per dihedral of the OpenMM force: particles aai, aaj, aak, aal and the per-torsion parameters."""
+        names = [self.force.getPerTorsionParameterName(i) for i in range(self.force.getNumPerTorsionParameters())]
+        rows = []
+        for i in range(self.force.getNumTorsions()):
+            aai, aaj, aak, aal, parameters = self.force.getTorsionParameters(i)
+            rows.append([aai, aaj, aak, aal, *parameters])
+        return pandas.DataFrame(rows, columns=['aai', 'aaj', 'aak', 'aal'] + names)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each dihedral of the parameter table at `coordinates` (nm), shape (..., dihedrals)."""
+        return self.k * backend.dihedral_energy(self.parameter_table, coordinates, self._checked_box(box))
+
 
 class BasePair(DNAForce, openmm.CustomHbondForce):
     def __init__(self, dna, k=1, k_name=None, force_group=10, cap=None, attr_ko=0, paircap=None):
+        """Base pairing. The donors and acceptors of the bases with particle indices in `skip_bases` are left out."""
         self.k = k
         self.k_name = k_name or 'k_basepair'
         self.force_group = force_group
@@ -187,6 +285,7 @@ class BasePair(DNAForce, openmm.CustomHbondForce):
         self.cap = cap # None or float/int (kJ/mol)
         self.attr_ko = attr_ko
         self.paircap = paircap
+        self.skip_bases = set(skip_bases)
         super().__init__(dna)
 
     def reset(self):
@@ -296,17 +395,37 @@ class BasePair(DNAForce, openmm.CustomHbondForce):
             # Here I am including the same atom twice,
             # it doesn't seem to break things
             for d1, d2, seqid in zip(D1_list, D2_list, D1['seqid']):
-                self.forces[i].addDonor(d1, d2, -1, parameters + [int(seqid)])
+                if d1 not in self.skip_bases:
+                    self.forces[i].addDonor(d1, d2, -1, parameters + [int(seqid)])
             for a1, a2, seqid in zip(A1_list, A2_list, A1['seqid']):
-                self.forces[i].addAcceptor(a1, a2, -1, [int(seqid)])
+                if a1 not in self.skip_bases:
+                    self.forces[i].addAcceptor(a1, a2, -1, [int(seqid)])
+
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per donor-acceptor pair of the OpenMM forces that is not masked by the sequence separation:
+        particles d1 (base), d2 (sugar), a1 (paired base), a2 (paired sugar), the parameters of the pair and the
+        cutoff."""
+        pairs = pandas.concat([hbond_pairs(force) for force in self.forces.values()], ignore_index=True)
+        pairs = pairs[(pairs['seqid_a'] - pairs['seqid_d']).abs() >= self.min_seq_sep]
+        return pairs[['d1', 'd2', 'a1', 'a2', 'phi0', 'sigma', 't01', 't02', 'rng', 'epsilon', 'alpha',
+                      'cutoff']].reset_index(drop=True)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each base pair of the parameter table at `coordinates` (nm), shape (..., pairs)."""
+        return self.k * backend.base_pair_energy(self.parameter_table, coordinates, self._checked_box(box))
 
     def addForce(self, system):
+        self.parameter_table
         for f in self.forces:
             system.addForce(self.forces[f])
 
 
 class CrossStacking(DNAForce):
-    def __init__(self, dna, k=1, k_name=None, force_group=11):
+    """Cross stacking. The donors and acceptors whose interactions involve a base with particle index in
+    `skip_bases` (the first particle of a donor, the first or third of an acceptor) are left out."""
+
+    def __init__(self, dna, k=1, k_name=None, force_group=11, skip_bases=()):
         self.k = k
         self.k_name = k_name or 'k_crossstacking'
         self.force_group = force_group
@@ -314,6 +433,7 @@ class CrossStacking(DNAForce):
         # energy expression. 3SPN2 masks 3 residues; open3SPN2 masks 2 (min_seq_sep=3), which has
         # a small effect on B-DNA and curved B-DNA energies.
         self.min_seq_sep = 3
+        self.skip_bases = set(skip_bases)
         super().__init__(dna)
 
     def reset(self):
@@ -435,14 +555,10 @@ class CrossStacking(DNAForce):
                           param['alpha_cs2'],
                           param['Sigma_2']]
             seqid = [int(donator.seqid)]
-            #if counter == 1:
-            #breakpoint()
-            try:
-                groups[d1t][0]['donors'][(d1, d2, d3)] = c1.addDonor(d1, d2, d3, seqid + [donator.resSeq])
-            except:
-                raise
-                breakpoint()
-            groups[d1t][1]['acceptors'][(d1, d2, d3)] = c2.addAcceptor(d1, d2, d3, parameters + seqid + [donator.resSeq])
+            if d1 not in self.skip_bases:
+                groups[d1t][0]['donors'][(d1, d2, d3)] = c1.addDonor(d1, d2, d3, seqid)
+            if not {d1, d3} & self.skip_bases:
+                groups[d1t][1]['acceptors'][(d1, d2, d3)] = c2.addAcceptor(d1, d2, d3, parameters + seqid)
             donors[d1t] += [d1]
             counter += 1
             
@@ -469,10 +585,10 @@ class CrossStacking(DNAForce):
                           param['alpha_cs1'],
                           param['Sigma_1']]
             seqid = [int(aceptor.seqid)]
-            #if counter in [0,37]: # first or last; gives energy of 0
-            #if counter in [0,36]: # first or second to last; base pairs aligned, opposite particle 3 orientations
-            groups[d1t][0]['acceptors'][(a1, a2, a3)] = c1.addAcceptor(a1, a2, a3, parameters + seqid + [aceptor.resSeq])
-            groups[d1t][1]['donors'][(a1, a2, a3)] = c2.addDonor(a1, a2, a3, seqid + [aceptor.resSeq])
+            if not {a1, a3} & self.skip_bases:
+                groups[d1t][0]['acceptors'][(a1, a2, a3)] = c1.addAcceptor(a1, a2, a3, parameters + seqid)
+            if a1 not in self.skip_bases:
+                groups[d1t][1]['donors'][(a1, a2, a3)] = c2.addDonor(a1, a2, a3, seqid)
             aceptors[d1t] += [a1]
             counter += 1
             #break
@@ -493,7 +609,23 @@ class CrossStacking(DNAForce):
                         force.addExclusion(donor_index, acceptor_index)
         #breakpoint()
 
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per donor-acceptor pair of the OpenMM forces that is not excluded or masked by the sequence
+        separation: particles d1 (base), d2 (sugar), a1 (paired base), a2 (paired sugar), a3 (neighbour of the
+        paired base), the parameters of the pair and the cutoff."""
+        pairs = pandas.concat([hbond_pairs(force) for forces in self.crossStackingForces.values() for force in forces],
+                              ignore_index=True)
+        pairs = pairs[(pairs['seqid_a'] - pairs['seqid_d']).abs() >= self.min_seq_sep]
+        return pairs[['d1', 'd2', 'a1', 'a2', 'a3', 't03', 't0CS', 'rng_CS', 'rng_BP', 'epsilon', 'alpha', 'sigma',
+                      'cutoff']].reset_index(drop=True)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each cross stacking of the parameter table at `coordinates` (nm), shape (..., pairs)."""
+        return self.k * backend.cross_stacking_energy(self.parameter_table, coordinates, self._checked_box(box))
+
     def addForce(self, system):
+        self.parameter_table
         for c1, c2 in self.crossStackingForces.values():
             system.addForce(c1)
             system.addForce(c2)
@@ -568,6 +700,24 @@ class Exclusion(DNAForce, openmm.CustomNonbondedForce):
             else:
                 parameters = [0, .1, 0]  # Null energy, some radius, non-base
             self.force.addParticle(parameters + [int(atom.seqid)])
+
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per particle pair of the OpenMM force that is not masked by the sequence separation or as a base
+        pair: particles aai, aaj, the combined epsilon and sigma of the pair and the cutoff."""
+        pairs = nonbonded_pairs(self.force)
+        base_pair = pairs['bt1'] + pairs['bt2'] == 5
+        pairs = pairs[((pairs['seqid2'] - pairs['seqid1']).abs() >= self.min_seq_sep) & ~base_pair]
+        return pandas.DataFrame({'aai': pairs['aai'],
+                                 'aaj': pairs['aaj'],
+                                 'epsilon': np.sqrt(pairs['epsilon1'] * pairs['epsilon2']),
+                                 'sigma': 0.5 * (pairs['sigma1'] + pairs['sigma2']),
+                                 'cutoff': self.force.getCutoffDistance().value_in_unit(unit.nanometer)}
+                                ).reset_index(drop=True)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each particle pair of the parameter table at `coordinates` (nm), shape (..., pairs)."""
+        return self.k * backend.exclusion_energy(self.parameter_table, coordinates, self._checked_box(box))
 
 
 class Electrostatics(DNAForce, openmm.CustomNonbondedForce):
@@ -655,3 +805,23 @@ class Electrostatics(DNAForce, openmm.CustomNonbondedForce):
                 parameters = [0]  # No charge if it is not DNA
             # print (i,parameters)
             self.force.addParticle(parameters + [int(atom.seqid)])
+
+    @functools.cached_property
+    def parameter_table(self):
+        """One row per particle pair of the OpenMM force that is not masked by the sequence separation: particles
+        aai, aaj, the product qq of their charges, the global parameters dh_length and denominator and the cutoff."""
+        global_parameters = {self.force.getGlobalParameterName(i): self.force.getGlobalParameterDefaultValue(i)
+                   for i in range(self.force.getNumGlobalParameters())}
+        pairs = nonbonded_pairs(self.force)
+        pairs = pairs[(pairs['seqid2'] - pairs['seqid1']).abs() >= self.min_seq_sep]
+        return pandas.DataFrame({'aai': pairs['aai'],
+                                 'aaj': pairs['aaj'],
+                                 'qq': pairs['q1'] * pairs['q2'],
+                                 'dh_length': global_parameters['dh_length'],
+                                 'denominator': global_parameters['denominator'],
+                                 'cutoff': self.force.getCutoffDistance().value_in_unit(unit.nanometer)}
+                                ).reset_index(drop=True)
+
+    def energy(self, coordinates, box=None):
+        """Energy (kJ/mol) of each particle pair of the parameter table at `coordinates` (nm), shape (..., pairs)."""
+        return self.k * backend.electrostatics_energy(self.parameter_table, coordinates, self._checked_box(box))
